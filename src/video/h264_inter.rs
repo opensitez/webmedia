@@ -2,14 +2,10 @@
 
 use super::h264::{
     AvcError, PictureParameters2005, PredictionWeightTable, RefPicReorder, SequenceParameters,
-    parse_cabac_inter_slice, type0_pic_order_count,
+    parse_cabac_inter_slice, picture_order_count,
 };
-use super::h264_cabac::{
-    CabacDecoder, ChromaAcContexts, ChromaDcContexts, CodedBlockContexts, CodedBlockPattern,
-    InterMbContexts, IntraPredCode, IntraPredContexts, Luma4x4Contexts, Luma8x8Contexts,
-    Luma16x16AcContexts, Luma16x16DcContexts, MbQpContexts, MotionVectorContexts,
-    ReferenceIndexContexts, Transform8x8Contexts, intra4x4_modes, intra8x8_modes,
-};
+use super::h264_cabac::{CodedBlockPattern, IntraPredCode, intra4x4_modes, intra8x8_modes};
+use super::h264_entropy::{Entropy, SliceData};
 use super::h264_deblock::{DeblockMb, filter_inter_picture};
 use super::h264_high::{MotionCell, Yuv420Picture, left_edge, upper_edge};
 use super::h264_intra::{
@@ -738,7 +734,7 @@ pub fn decode_cabac_p_2005(
     let reference = references
         .last()
         .ok_or(AvcError::Unsupported("P reference picture"))?;
-    if !matches!(sps.profile_idc, 77 | 100)
+    if !matches!(sps.profile_idc, 66 | 77 | 100)
         || sps.chroma_format_idc != 1
         || sps.bit_depth_luma != 8
         || sps.bit_depth_chroma != 8
@@ -793,11 +789,12 @@ pub fn decode_cabac_p_2005(
     }
     let width_mbs = sps.width_mbs as usize;
     let height_mbs = sps.frame_height_mbs as usize;
-    let (pic_order_cnt_msb, pic_order_cnt) = type0_pic_order_count(
+    let (pic_order_cnt_msb, pic_order_cnt) = picture_order_count(
+        sps,
         slice.pic_order_cnt_lsb,
-        sps.pic_order_cnt_lsb_bits
-            .ok_or(AvcError::Unsupported("POC type"))?,
-        Some((reference.pic_order_cnt_msb, reference.pic_order_cnt_lsb)),
+        slice.frame_num,
+        nal[0],
+        Some(reference.order_state()),
     )?;
     let mut picture = Yuv420Picture {
         width: reference.width,
@@ -818,23 +815,15 @@ pub fn decode_cabac_p_2005(
     };
     let mb_count = width_mbs * height_mbs;
     let mut states = WorkingStates::<InterMbState>::for_picture(mb_count, width_mbs, !slice.deblocking_disabled);
-    let mut decoder = CabacDecoder::new(&slice.rbsp[slice.data_byte_offset..])?;
-    let mut inter = InterMbContexts::new(slice.slice_qp, slice.cabac_init_idc, false)?;
-    let mut vectors = MotionVectorContexts::new(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut reference_indices = ReferenceIndexContexts::new(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut patterns = CodedBlockContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut chroma_contexts = ChromaDcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut chroma_ac_contexts = ChromaAcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma_dc_contexts =
-        Luma16x16DcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma_ac_contexts =
-        Luma16x16AcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma4_contexts = Luma4x4Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma8_contexts = Luma8x8Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut transform_contexts =
-        Transform8x8Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut intra_pred_contexts = IntraPredContexts::new(slice.slice_qp)?;
-    let mut qp_contexts = MbQpContexts::new(slice.slice_qp)?;
+    let mut entropy = Entropy::inter(SliceData {
+        rbsp: &slice.rbsp,
+        cabac: pps.core.cabac,
+        data_bit_offset: slice.data_bit_offset,
+        slice_qp: slice.slice_qp,
+        cabac_init_idc: slice.cabac_init_idc,
+        width_mbs,
+        mb_count,
+    }, false)?;
     let mut qp = slice.slice_qp;
     let mut previous_qp_delta_nonzero = false;
     let trace_failing_p = std::env::var_os("WEBMEDIA_TRACE_P_MB").is_some()
@@ -846,6 +835,7 @@ pub fn decode_cabac_p_2005(
             #[cfg(test)]
             let _profile_mb = profiling::scope(profiling::Stage::EntropyState);
             let index = y * width_mbs + x;
+            entropy.begin_mb(index);
             let left = (x > 0).then(|| states[index - 1].as_ref()).flatten();
             let above = (y > 0)
                 .then(|| states[index - width_mbs].as_ref())
@@ -856,9 +846,7 @@ pub fn decode_cabac_p_2005(
             let upper_left = (y > 0 && x > 0)
                 .then(|| states[index - width_mbs - 1].as_ref())
                 .flatten();
-            let skipped = decoder.inter_mb_skip_flag(
-                &mut inter,
-                left.map(|mb| mb.skipped),
+            let skipped = entropy.inter_mb_skip_flag(left.map(|mb| mb.skipped),
                 above.map(|mb| mb.skipped),
             )?;
             if trace_failing_p
@@ -868,7 +856,7 @@ pub fn decode_cabac_p_2005(
             {
                 eprintln!(
                     "P MB {index}: skipped={skipped} bits={}",
-                    decoder.consumed_bits()
+                    entropy.consumed_bits()
                 );
             }
             let left_reference = p_neighbor_motion(left, 3);
@@ -914,21 +902,19 @@ pub fn decode_cabac_p_2005(
                     0,
                 )
             } else {
-                let kind = decoder.p_inter_mb_type(&mut inter)?;
+                let kind = entropy.p_inter_mb_type()?;
                 if trace_failing_p
                     && (slice.pic_order_cnt_lsb == 40 && index <= 130
                         || slice.pic_order_cnt_lsb == 2
                             && ((460..=470).contains(&index) || (580..=604).contains(&index)))
                 {
-                    eprintln!("P MB {index}: kind={kind} bits={}", decoder.consumed_bits());
+                    eprintln!("P MB {index}: kind={kind} bits={}", entropy.consumed_bits());
                 }
                 if kind >= 5 {
                     let intra_kind = kind - 5;
                     if intra_kind == 0 {
                         let transform8x8 = if pps.transform_8x8 {
-                            decoder.transform_size_8x8_flag(
-                                &mut transform_contexts,
-                                left.map(|mb| mb.transform8x8),
+                            entropy.transform_size_8x8_flag(left.map(|mb| mb.transform8x8),
                                 above.map(|mb| mb.transform8x8),
                             )?
                         } else {
@@ -942,7 +928,7 @@ pub fn decode_cabac_p_2005(
                                 remaining_mode: None,
                             }; 4];
                             for code in &mut codes {
-                                *code = decoder.intra_luma_pred_code(&mut intra_pred_contexts)?;
+                                *code = entropy.intra_luma_pred_code()?;
                             }
                             modes8 = intra8x8_modes(
                                 &codes,
@@ -955,7 +941,7 @@ pub fn decode_cabac_p_2005(
                                 remaining_mode: None,
                             }; 16];
                             for code in &mut codes {
-                                *code = decoder.intra_luma_pred_code(&mut intra_pred_contexts)?;
+                                *code = entropy.intra_luma_pred_code()?;
                             }
                             modes4 = intra4x4_modes(
                                 &codes,
@@ -963,19 +949,16 @@ pub fn decode_cabac_p_2005(
                                 above.map(|mb| intra4_edges(&mb, false)),
                             )?;
                         }
-                        let chroma_mode = decoder.intra_chroma_pred_mode(
-                            &mut intra_pred_contexts,
-                            left.map(|mb| mb.chroma_mode),
+                        let chroma_mode = entropy.intra_chroma_pred_mode(left.map(|mb| mb.chroma_mode),
                             above.map(|mb| mb.chroma_mode),
                         )?;
-                        let coded = decoder.coded_block_pattern(
-                            &mut patterns,
-                            left.map(|mb| mb.coded),
+                        let coded = entropy.coded_block_pattern(left.map(|mb| mb.coded),
                             above.map(|mb| mb.coded),
+                            true,
                         )?;
                         if coded.luma != 0 || coded.chroma != 0 {
                             let delta =
-                                decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero)?;
+                                entropy.mb_qp_delta(previous_qp_delta_nonzero)?;
                             previous_qp_delta_nonzero = delta != 0;
                             qp = (qp + delta).rem_euclid(52);
                         } else {
@@ -990,7 +973,7 @@ pub fn decode_cabac_p_2005(
                             let mut blocks = [[0; 64]; 4];
                             for (region, levels) in blocks.iter_mut().enumerate() {
                                 if coded.luma & (1 << region) != 0 {
-                                    *levels = decoder.luma8x8_coefficients(&mut luma8_contexts)?;
+                                    *levels = entropy.luma8x8_coefficients()?;
                                 }
                             }
                             let luma = reconstruct_intra8x8_luma(
@@ -1010,9 +993,7 @@ pub fn decode_cabac_p_2005(
                                 [edge(2), edge(2), edge(3), edge(3)],
                             )
                         } else {
-                            let blocks = decoder.luma4x4_macroblock(
-                                &mut luma4_contexts,
-                                coded.luma,
+                            let blocks = entropy.luma4x4_macroblock(coded.luma,
                                 left.map(|mb| mb.luma_ac_right),
                                 above.map(|mb| mb.luma_ac_bottom),
                             )?;
@@ -1030,9 +1011,7 @@ pub fn decode_cabac_p_2005(
                         let mut chroma_dc = [[0; 4]; 2];
                         if coded.chroma != 0 {
                             for (channel, levels) in chroma_dc.iter_mut().enumerate() {
-                                *levels = decoder.chroma_dc_coefficients(
-                                    &mut chroma_contexts,
-                                    left.map(|mb| mb.chroma_dc_coded[channel]),
+                                *levels = entropy.chroma_dc_coefficients(left.map(|mb| mb.chroma_dc_coded[channel]),
                                     above.map(|mb| mb.chroma_dc_coded[channel]),
                                 )?;
                             }
@@ -1040,9 +1019,7 @@ pub fn decode_cabac_p_2005(
                         let mut chroma_ac = [[[0; 15]; 4]; 2];
                         if coded.chroma == 2 {
                             for (channel, blocks) in chroma_ac.iter_mut().enumerate() {
-                                *blocks = decoder.chroma_ac_macroblock(
-                                    &mut chroma_ac_contexts,
-                                    left.map(|mb| mb.chroma_ac_right[channel]),
+                                *blocks = entropy.chroma_ac_macroblock(channel, left.map(|mb| mb.chroma_ac_right[channel]),
                                     above.map(|mb| mb.chroma_ac_bottom[channel]),
                                 )?;
                             }
@@ -1101,12 +1078,12 @@ pub fn decode_cabac_p_2005(
                                 })
                             }),
                         });
-                        let ended = decoder.terminate()?;
+                        let ended = entropy.end_of_slice()?;
                         if ended != (index + 1 == mb_count) {
                             if std::env::var_os("WEBMEDIA_TRACE_P").is_some() {
                                 eprintln!(
                                     "P slice ended={ended} at MB {index}, bits={}",
-                                    decoder.consumed_bits()
+                                    entropy.consumed_bits()
                                 );
                             }
                             return Err(AvcError::Unsupported(
@@ -1123,23 +1100,17 @@ pub fn decode_cabac_p_2005(
                         chroma: ((intra_kind - 1) / 4) % 3,
                         pcm: false,
                     };
-                    let chroma_mode = decoder.intra_chroma_pred_mode(
-                        &mut intra_pred_contexts,
-                        left.map(|mb| mb.chroma_mode),
+                    let chroma_mode = entropy.intra_chroma_pred_mode(left.map(|mb| mb.chroma_mode),
                         above.map(|mb| mb.chroma_mode),
                     )?;
-                    let delta = decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero)?;
+                    let delta = entropy.mb_qp_delta(previous_qp_delta_nonzero)?;
                     previous_qp_delta_nonzero = delta != 0;
                     qp = (qp + delta).rem_euclid(52);
-                    let luma_dc = decoder.luma16x16_dc_coefficients(
-                        &mut luma_dc_contexts,
-                        left.map(|mb| mb.intra16 && mb.luma_dc_coded),
+                    let luma_dc = entropy.luma16x16_dc_coefficients(left.map(|mb| mb.intra16 && mb.luma_dc_coded),
                         above.map(|mb| mb.intra16 && mb.luma_dc_coded),
                     )?;
                     let luma_ac = if coded.luma != 0 {
-                        decoder.luma16x16_ac_macroblock(
-                            &mut luma_ac_contexts,
-                            left.map(|mb| mb.luma_ac_right),
+                        entropy.luma16x16_ac_macroblock(left.map(|mb| mb.luma_ac_right),
                             above.map(|mb| mb.luma_ac_bottom),
                         )?
                     } else {
@@ -1148,9 +1119,7 @@ pub fn decode_cabac_p_2005(
                     let mut chroma_dc = [[0; 4]; 2];
                     if coded.chroma != 0 {
                         for (channel, levels) in chroma_dc.iter_mut().enumerate() {
-                            *levels = decoder.chroma_dc_coefficients(
-                                &mut chroma_contexts,
-                                left.map(|mb| mb.coded.chroma != 0 && mb.chroma_dc_coded[channel]),
+                            *levels = entropy.chroma_dc_coefficients(left.map(|mb| mb.coded.chroma != 0 && mb.chroma_dc_coded[channel]),
                                 above.map(|mb| mb.coded.chroma != 0 && mb.chroma_dc_coded[channel]),
                             )?;
                         }
@@ -1158,9 +1127,7 @@ pub fn decode_cabac_p_2005(
                     let mut chroma_ac = [[[0; 15]; 4]; 2];
                     if coded.chroma == 2 {
                         for (channel, blocks) in chroma_ac.iter_mut().enumerate() {
-                            *blocks = decoder.chroma_ac_macroblock(
-                                &mut chroma_ac_contexts,
-                                left.map(|mb| mb.chroma_ac_right[channel]),
+                            *blocks = entropy.chroma_ac_macroblock(channel, left.map(|mb| mb.chroma_ac_right[channel]),
                                 above.map(|mb| mb.chroma_ac_bottom[channel]),
                             )?;
                         }
@@ -1232,12 +1199,12 @@ pub fn decode_cabac_p_2005(
                             })
                         }),
                     });
-                    let ended = decoder.terminate()?;
+                    let ended = entropy.end_of_slice()?;
                     if ended != (index + 1 == mb_count) {
                         if std::env::var_os("WEBMEDIA_TRACE_P").is_some() {
                             eprintln!(
                                 "P slice ended={ended} at MB {index}, bits={}",
-                                decoder.consumed_bits()
+                                entropy.consumed_bits()
                             );
                         }
                         return Err(AvcError::Unsupported(
@@ -1246,13 +1213,16 @@ pub fn decode_cabac_p_2005(
                     }
                     continue;
                 }
-                if kind > 3 {
+                if kind > 4 {
                     return Err(AvcError::Unsupported("P macroblock partition mode"));
                 }
+                // P_8x8ref0 (CAVLC only) is P_8x8 with every reference index 0.
+                let all_refs_zero = kind == 4;
+                let kind = kind.min(3);
                 let (motion, mvd, ref_indices) = if kind == 3 {
                     let mut modes = [0u8; 4];
                     for mode in &mut modes {
-                        *mode = decoder.p_sub_mb_type(&mut inter)?;
+                        *mode = entropy.p_sub_mb_type()?;
                     }
                     let mut refs = [0u8; 4];
                     for part in 0..4 {
@@ -1270,15 +1240,13 @@ pub fn decode_cabac_p_2005(
                                 .map(|mb| mb.refs4[12 + part % 2 * 2]),
                             _ => None,
                         };
-                        if slice.ref_idx_l0 > 1 {
-                            refs[part] = decoder.reference_index(
-                                &mut reference_indices,
-                                left_ref,
+                        if slice.ref_idx_l0 > 1 && !all_refs_zero {
+                            refs[part] = entropy.reference_index(left_ref,
                                 above_ref,
                                 slice.ref_idx_l0,
                             ).map_err(|error| {
                                 if std::env::var_os("WEBMEDIA_TRACE_P").is_some() {
-                                    eprintln!("P sub-ref at mb={index} part={part} modes={modes:?} refs={refs:?} bits={} active={}: {error:?}", decoder.consumed_bits(), slice.ref_idx_l0);
+                                    eprintln!("P sub-ref at mb={index} part={part} modes={modes:?} refs={refs:?} bits={} active={}: {error:?}", entropy.consumed_bits(), slice.ref_idx_l0);
                                 }
                                 error
                             })?;
@@ -1339,15 +1307,11 @@ pub fn decode_cabac_p_2005(
                             let am = neighbor(sx as isize - 1, sy as isize, &cell_mvd, true);
                             let bm = neighbor(sx as isize, sy as isize - 1, &cell_mvd, true);
                             let delta = [
-                                decoder.motion_vector_difference(
-                                    &mut vectors,
-                                    0,
+                                entropy.motion_vector_difference(0,
                                     am.map(|v| v[0]),
                                     bm.map(|v| v[0]),
                                 )?,
-                                decoder.motion_vector_difference(
-                                    &mut vectors,
-                                    1,
+                                entropy.motion_vector_difference(1,
                                     am.map(|v| v[1]),
                                     bm.map(|v| v[1]),
                                 )?,
@@ -1417,9 +1381,7 @@ pub fn decode_cabac_p_2005(
                             None
                         };
                         if slice.ref_idx_l0 > 1 {
-                            refs[part] = decoder.reference_index(
-                                &mut reference_indices,
-                                left_ref,
+                            refs[part] = entropy.reference_index(left_ref,
                                 above_ref,
                                 slice.ref_idx_l0,
                             )?;
@@ -1431,15 +1393,11 @@ pub fn decode_cabac_p_2005(
                         _ => [refs[0]; 4],
                     };
                     let top_mvd = [
-                        decoder.motion_vector_difference(
-                            &mut vectors,
-                            0,
+                        entropy.motion_vector_difference(0,
                             left.map(|mb| mb.mvd4[3][0]),
                             above.map(|mb| mb.mvd4[12][0]),
                         )?,
-                        decoder.motion_vector_difference(
-                            &mut vectors,
-                            1,
+                        entropy.motion_vector_difference(1,
                             left.map(|mb| mb.mvd4[3][1]),
                             above.map(|mb| mb.mvd4[12][1]),
                         )?,
@@ -1485,15 +1443,11 @@ pub fn decode_cabac_p_2005(
                             above.map(|mb| mb.mvd4[14][1])
                         };
                         let bottom_mvd = [
-                            decoder.motion_vector_difference(
-                                &mut vectors,
-                                0,
+                            entropy.motion_vector_difference(0,
                                 second_left_mvd,
                                 second_above_mvd,
                             )?,
-                            decoder.motion_vector_difference(
-                                &mut vectors,
-                                1,
+                            entropy.motion_vector_difference(1,
                                 second_left_mvd_y,
                                 second_above_mvd_y,
                             )?,
@@ -1555,25 +1509,22 @@ pub fn decode_cabac_p_2005(
                         ([top; 4], [top_mvd; 4], refs)
                     }
                 };
-                let coded = decoder.coded_block_pattern(
-                    &mut patterns,
-                    left.map(|mb| mb.coded),
+                let coded = entropy.coded_block_pattern(left.map(|mb| mb.coded),
                     above.map(|mb| mb.coded),
+                    false,
                 )?;
                 let transform8x8 = if coded.luma != 0
                     && pps.transform_8x8
                     && sub_partitions.is_none_or(|parts| parts.modes.iter().all(|&mode| mode == 0))
                 {
-                    decoder.transform_size_8x8_flag(
-                        &mut transform_contexts,
-                        left.map(|mb| mb.transform8x8),
+                    entropy.transform_size_8x8_flag(left.map(|mb| mb.transform8x8),
                         above.map(|mb| mb.transform8x8),
                     )?
                 } else {
                     false
                 };
                 if coded.luma != 0 || coded.chroma != 0 {
-                    let delta = decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero)?;
+                    let delta = entropy.mb_qp_delta(previous_qp_delta_nonzero)?;
                     previous_qp_delta_nonzero = delta != 0;
                     qp = (qp + delta).rem_euclid(52);
                 } else {
@@ -1585,14 +1536,12 @@ pub fn decode_cabac_p_2005(
                     let mut blocks = [[0; 64]; 4];
                     for (region, levels) in blocks.iter_mut().enumerate() {
                         if coded.luma & (1 << region) != 0 {
-                            *levels = decoder.luma8x8_coefficients(&mut luma8_contexts)?;
+                            *levels = entropy.luma8x8_coefficients()?;
                         }
                     }
                     InterLumaResidual::EightByEight(blocks)
                 } else {
-                    InterLumaResidual::FourByFour(decoder.luma4x4_macroblock(
-                        &mut luma4_contexts,
-                        coded.luma,
+                    InterLumaResidual::FourByFour(entropy.luma4x4_macroblock(coded.luma,
                         Some(left.map_or([false; 4], |mb| mb.luma_ac_right)),
                         Some(above.map_or([false; 4], |mb| mb.luma_ac_bottom)),
                     )?)
@@ -1600,9 +1549,7 @@ pub fn decode_cabac_p_2005(
                 let dc_levels = if coded.chroma != 0 {
                     let mut levels = [[0; 4]; 2];
                     for channel in 0..2 {
-                        levels[channel] = decoder.chroma_dc_coefficients(
-                            &mut chroma_contexts,
-                            Some(left.is_some_and(|mb| mb.chroma_dc_coded[channel])),
+                        levels[channel] = entropy.chroma_dc_coefficients(Some(left.is_some_and(|mb| mb.chroma_dc_coded[channel])),
                             Some(above.is_some_and(|mb| mb.chroma_dc_coded[channel])),
                         )?;
                     }
@@ -1613,9 +1560,7 @@ pub fn decode_cabac_p_2005(
                 let mut ac_levels = [[[0; 15]; 4]; 2];
                 if coded.chroma == 2 {
                     for (channel, blocks) in ac_levels.iter_mut().enumerate() {
-                        *blocks = decoder.chroma_ac_macroblock(
-                            &mut chroma_ac_contexts,
-                            Some(left.map_or([false; 2], |mb| mb.chroma_ac_right[channel])),
+                        *blocks = entropy.chroma_ac_macroblock(channel, Some(left.map_or([false; 2], |mb| mb.chroma_ac_right[channel])),
                             Some(above.map_or([false; 2], |mb| mb.chroma_ac_bottom[channel])),
                         )?;
                     }
@@ -1746,12 +1691,12 @@ pub fn decode_cabac_p_2005(
                 l0: Some((state.refs4[cell], state.motion4[cell])),
                 l1: None,
             });
-            let ended = decoder.terminate()?;
+            let ended = entropy.end_of_slice()?;
             if ended != (index + 1 == mb_count) {
                 if std::env::var_os("WEBMEDIA_TRACE_P").is_some() {
                     eprintln!(
                         "P slice ended={ended} at MB {index}, bits={}",
-                        decoder.consumed_bits()
+                        entropy.consumed_bits()
                     );
                 }
                 return Err(AvcError::Unsupported(
@@ -1894,7 +1839,7 @@ pub fn decode_cabac_b_2005(
 ) -> Result<Yuv420Picture, AvcError> {
     #[cfg(test)]
     let _profile_picture = profiling::scope(profiling::Stage::Other);
-    if !matches!(sps.profile_idc, 77 | 100)
+    if !matches!(sps.profile_idc, 66 | 77 | 100)
         || sps.chroma_format_idc != 1
         || sps.bit_depth_luma != 8
         || sps.bit_depth_chroma != 8
@@ -1939,14 +1884,12 @@ pub fn decode_cabac_b_2005(
     let last_reference = references
         .last()
         .ok_or(AvcError::Unsupported("B reference picture"))?;
-    let (poc_msb, poc) = type0_pic_order_count(
+    let (poc_msb, poc) = picture_order_count(
+        sps,
         slice.pic_order_cnt_lsb,
-        sps.pic_order_cnt_lsb_bits
-            .ok_or(AvcError::Unsupported("POC type"))?,
-        Some((
-            last_reference.pic_order_cnt_msb,
-            last_reference.pic_order_cnt_lsb,
-        )),
+        slice.frame_num,
+        nal[0],
+        Some(last_reference.order_state()),
     )?;
     if std::env::var_os("WEBMEDIA_TRACE_B").is_some() {
         eprintln!("B picture poc={poc} poc_lsb={}", slice.pic_order_cnt_lsb);
@@ -1982,23 +1925,15 @@ pub fn decode_cabac_b_2005(
     };
     let mb_count = width_mbs * height_mbs;
     let mut states = WorkingStates::<BMbState>::for_picture(mb_count, width_mbs, !slice.deblocking_disabled);
-    let mut decoder = CabacDecoder::new(&slice.rbsp[slice.data_byte_offset..])?;
-    let mut inter = InterMbContexts::new(slice.slice_qp, slice.cabac_init_idc, true)?;
-    let mut vectors = MotionVectorContexts::new(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut reference_indices = ReferenceIndexContexts::new(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut patterns = CodedBlockContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut chroma_dc_contexts = ChromaDcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut chroma_ac_contexts = ChromaAcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma4_contexts = Luma4x4Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma8_contexts = Luma8x8Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma_dc_contexts =
-        Luma16x16DcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut luma_ac_contexts =
-        Luma16x16AcContexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut intra_pred_contexts = IntraPredContexts::new(slice.slice_qp)?;
-    let mut transform_contexts =
-        Transform8x8Contexts::new_inter(slice.slice_qp, slice.cabac_init_idc)?;
-    let mut qp_contexts = MbQpContexts::new(slice.slice_qp)?;
+    let mut entropy = Entropy::inter(SliceData {
+        rbsp: &slice.rbsp,
+        cabac: pps.core.cabac,
+        data_bit_offset: slice.data_bit_offset,
+        slice_qp: slice.slice_qp,
+        cabac_init_idc: slice.cabac_init_idc,
+        width_mbs,
+        mb_count,
+    }, true)?;
     let mut qp = slice.slice_qp;
     let mut previous_qp_delta_nonzero = false;
     let trace_b = std::env::var_os("WEBMEDIA_TRACE_B").is_some()
@@ -2011,9 +1946,10 @@ pub fn decode_cabac_b_2005(
         let mut type_row = String::new();
         for x in 0..width_mbs {
             let index = y * width_mbs + x;
+            entropy.begin_mb(index);
             #[cfg(test)]
             let _profile_mb = profiling::scope(profiling::Stage::EntropyState);
-            let mb_start_bits = if trace_b { decoder.consumed_bits() } else { 0 };
+            let mb_start_bits = if trace_b { entropy.consumed_bits() } else { 0 };
             let left = (x > 0).then(|| states[index - 1].as_ref()).flatten();
             let above = (y > 0)
                 .then(|| states[index - width_mbs].as_ref())
@@ -2030,17 +1966,13 @@ pub fn decode_cabac_b_2005(
                     .flatten()
                     .map(|state| &state.motion4),
             ];
-            let skipped = decoder.inter_mb_skip_flag(
-                &mut inter,
-                left.map(|state| state.skipped),
+            let skipped = entropy.inter_mb_skip_flag(left.map(|state| state.skipped),
                 above.map(|state| state.skipped),
             )?;
             let kind = if skipped {
                 0
             } else {
-                decoder.b_inter_mb_type(
-                    &mut inter,
-                    left.map(|state| state.direct),
+                entropy.b_inter_mb_type(left.map(|state| state.direct),
                     above.map(|state| state.direct),
                 )?
             };
@@ -2056,9 +1988,7 @@ pub fn decode_cabac_b_2005(
             }
             if kind == 23 {
                 let transform8x8 = if pps.transform_8x8 {
-                    decoder.transform_size_8x8_flag(
-                        &mut transform_contexts,
-                        left.map(|state| state.transform8x8),
+                    entropy.transform_size_8x8_flag(left.map(|state| state.transform8x8),
                         above.map(|state| state.transform8x8),
                     )?
                 } else {
@@ -2072,7 +2002,7 @@ pub fn decode_cabac_b_2005(
                         remaining_mode: None,
                     }; 4];
                     for code in &mut codes {
-                        *code = decoder.intra_luma_pred_code(&mut intra_pred_contexts)?;
+                        *code = entropy.intra_luma_pred_code()?;
                     }
                     modes8 = intra8x8_modes(
                         &codes,
@@ -2085,7 +2015,7 @@ pub fn decode_cabac_b_2005(
                         remaining_mode: None,
                     }; 16];
                     for code in &mut codes {
-                        *code = decoder.intra_luma_pred_code(&mut intra_pred_contexts)?;
+                        *code = entropy.intra_luma_pred_code()?;
                     }
                     modes4 = intra4x4_modes(
                         &codes,
@@ -2093,18 +2023,15 @@ pub fn decode_cabac_b_2005(
                         above.map(|state| b_intra4_edges(&state, false)),
                     )?;
                 }
-                let chroma_mode = decoder.intra_chroma_pred_mode(
-                    &mut intra_pred_contexts,
-                    left.map(|state| state.chroma_mode),
+                let chroma_mode = entropy.intra_chroma_pred_mode(left.map(|state| state.chroma_mode),
                     above.map(|state| state.chroma_mode),
                 )?;
-                let coded = decoder.coded_block_pattern(
-                    &mut patterns,
-                    left.map(|state| state.coded),
+                let coded = entropy.coded_block_pattern(left.map(|state| state.coded),
                     above.map(|state| state.coded),
+                    true,
                 )?;
                 if coded.luma != 0 || coded.chroma != 0 {
-                    let delta = decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero)?;
+                    let delta = entropy.mb_qp_delta(previous_qp_delta_nonzero)?;
                     previous_qp_delta_nonzero = delta != 0;
                     qp = (qp + delta).rem_euclid(52);
                 } else {
@@ -2119,7 +2046,7 @@ pub fn decode_cabac_b_2005(
                     let mut blocks = [[0; 64]; 4];
                     for (region, levels) in blocks.iter_mut().enumerate() {
                         if coded.luma & (1 << region) != 0 {
-                            *levels = decoder.luma8x8_coefficients(&mut luma8_contexts)?;
+                            *levels = entropy.luma8x8_coefficients()?;
                         }
                     }
                     let luma = reconstruct_intra8x8_luma(
@@ -2138,9 +2065,7 @@ pub fn decode_cabac_b_2005(
                         [edge(2), edge(2), edge(3), edge(3)],
                     )
                 } else {
-                    let blocks = decoder.luma4x4_macroblock(
-                        &mut luma4_contexts,
-                        coded.luma,
+                    let blocks = entropy.luma4x4_macroblock(coded.luma,
                         left.map(|state| state.luma_right),
                         above.map(|state| state.luma_bottom),
                     )?;
@@ -2158,9 +2083,7 @@ pub fn decode_cabac_b_2005(
                 let mut chroma_dc = [[0; 4]; 2];
                 if coded.chroma != 0 {
                     for (channel, levels) in chroma_dc.iter_mut().enumerate() {
-                        *levels = decoder.chroma_dc_coefficients(
-                            &mut chroma_dc_contexts,
-                            left.map(|state| state.chroma_dc[channel]),
+                        *levels = entropy.chroma_dc_coefficients(left.map(|state| state.chroma_dc[channel]),
                             above.map(|state| state.chroma_dc[channel]),
                         )?;
                     }
@@ -2168,9 +2091,7 @@ pub fn decode_cabac_b_2005(
                 let mut chroma_ac = [[[0; 15]; 4]; 2];
                 if coded.chroma == 2 {
                     for (channel, blocks) in chroma_ac.iter_mut().enumerate() {
-                        *blocks = decoder.chroma_ac_macroblock(
-                            &mut chroma_ac_contexts,
-                            left.map(|state| state.chroma_right[channel]),
+                        *blocks = entropy.chroma_ac_macroblock(channel, left.map(|state| state.chroma_right[channel]),
                             above.map(|state| state.chroma_bottom[channel]),
                         )?;
                     }
@@ -2225,12 +2146,12 @@ pub fn decode_cabac_b_2005(
                             .map(|block| chroma_ac[channel][block].iter().any(|&level| level != 0))
                     }),
                 });
-                let ended = decoder.terminate()?;
+                let ended = entropy.end_of_slice()?;
                 if ended != (index + 1 == mb_count) {
                     if trace_b {
                         eprintln!(
                             "B intra-nxn termination at {index}: ended={ended} bits={}",
-                            decoder.consumed_bits()
+                            entropy.consumed_bits()
                         );
                     }
                     return Err(AvcError::Unsupported(
@@ -2246,23 +2167,17 @@ pub fn decode_cabac_b_2005(
                     chroma: ((intra_kind - 1) / 4) % 3,
                     pcm: false,
                 };
-                let chroma_mode = decoder.intra_chroma_pred_mode(
-                    &mut intra_pred_contexts,
-                    left.map(|state| state.chroma_mode),
+                let chroma_mode = entropy.intra_chroma_pred_mode(left.map(|state| state.chroma_mode),
                     above.map(|state| state.chroma_mode),
                 )?;
-                let delta = decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero)?;
+                let delta = entropy.mb_qp_delta(previous_qp_delta_nonzero)?;
                 previous_qp_delta_nonzero = delta != 0;
                 qp = (qp + delta).rem_euclid(52);
-                let luma_dc = decoder.luma16x16_dc_coefficients(
-                    &mut luma_dc_contexts,
-                    left.map(|state| state.intra16 && state.luma_dc),
+                let luma_dc = entropy.luma16x16_dc_coefficients(left.map(|state| state.intra16 && state.luma_dc),
                     above.map(|state| state.intra16 && state.luma_dc),
                 )?;
                 let luma_ac = if coded.luma != 0 {
-                    decoder.luma16x16_ac_macroblock(
-                        &mut luma_ac_contexts,
-                        left.map(|state| state.luma_right),
+                    entropy.luma16x16_ac_macroblock(left.map(|state| state.luma_right),
                         above.map(|state| state.luma_bottom),
                     )?
                 } else {
@@ -2271,9 +2186,7 @@ pub fn decode_cabac_b_2005(
                 let mut chroma_dc = [[0; 4]; 2];
                 if coded.chroma != 0 {
                     for channel in 0..2 {
-                        chroma_dc[channel] = decoder.chroma_dc_coefficients(
-                            &mut chroma_dc_contexts,
-                            left.map(|state| state.chroma_dc[channel]),
+                        chroma_dc[channel] = entropy.chroma_dc_coefficients(left.map(|state| state.chroma_dc[channel]),
                             above.map(|state| state.chroma_dc[channel]),
                         )?;
                     }
@@ -2281,9 +2194,7 @@ pub fn decode_cabac_b_2005(
                 let mut chroma_ac = [[[0; 15]; 4]; 2];
                 if coded.chroma == 2 {
                     for channel in 0..2 {
-                        chroma_ac[channel] = decoder.chroma_ac_macroblock(
-                            &mut chroma_ac_contexts,
-                            left.map(|state| state.chroma_right[channel]),
+                        chroma_ac[channel] = entropy.chroma_ac_macroblock(channel, left.map(|state| state.chroma_right[channel]),
                             above.map(|state| state.chroma_bottom[channel]),
                         )?;
                     }
@@ -2349,7 +2260,7 @@ pub fn decode_cabac_b_2005(
                         [2, 3].map(|part| chroma_ac[channel][part].iter().any(|&level| level != 0))
                     }),
                 });
-                let ended = decoder.terminate()?;
+                let ended = entropy.end_of_slice()?;
                 if ended != (index + 1 == mb_count) {
                     if trace_b {
                         eprintln!("B intra termination at {index}: ended={ended}");
@@ -2405,7 +2316,7 @@ pub fn decode_cabac_b_2005(
                 let mut submodes = [0u8; 4];
                 let mut masks = [0u8; 4];
                 for part in 0..4 {
-                    subtypes[part] = decoder.b_sub_mb_type(&mut inter)?;
+                    subtypes[part] = entropy.b_sub_mb_type()?;
                     (submodes[part], masks[part]) = b_sub_partition_mode(subtypes[part])?;
                     direct_regions[part] = subtypes[part] == 0;
                 }
@@ -2414,7 +2325,7 @@ pub fn decode_cabac_b_2005(
                 if trace_b && submodes.iter().any(|&mode| mode != 0) {
                     eprintln!(
                         "B subtypes at MB {index} ({x},{y}): {subtypes:?} bits={}",
-                        decoder.consumed_bits()
+                        entropy.consumed_bits()
                     );
                 }
                 let mut refs = [[0u8; 4]; 2];
@@ -2448,9 +2359,7 @@ pub fn decode_cabac_b_2005(
                             None
                         };
                         if active > 1 {
-                            refs[list][part] = decoder.reference_index(
-                                &mut reference_indices,
-                                left_ref,
+                            refs[list][part] = entropy.reference_index(left_ref,
                                 above_ref,
                                 active,
                             ).map_err(|error| {
@@ -2459,7 +2368,7 @@ pub fn decode_cabac_b_2005(
                                         "B sub-ref error at MB {index} ({x},{y}) part={part} list={list} subtypes={subtypes:?} refs={refs:?} neighbors=({left_ref:?},{above_ref:?}) direct=({:?},{:?}) active={active} bits={}: {error:?}",
                                         left.map(|state| state.direct),
                                         above.map(|state| state.direct),
-                                        decoder.consumed_bits()
+                                        entropy.consumed_bits()
                                     );
                                 }
                                 error
@@ -2502,15 +2411,11 @@ pub fn decode_cabac_b_2005(
                                 above.map(|state| state.mvd4[list][12 + sx])
                             };
                             let delta = [
-                                decoder.motion_vector_difference(
-                                    &mut vectors,
-                                    0,
+                                entropy.motion_vector_difference(0,
                                     left_mvd.map(|value| value[0]),
                                     above_mvd.map(|value| value[0]),
                                 )?,
-                                decoder.motion_vector_difference(
-                                    &mut vectors,
-                                    1,
+                                entropy.motion_vector_difference(1,
                                     left_mvd.map(|value| value[1]),
                                     above_mvd.map(|value| value[1]),
                                 )?,
@@ -2666,9 +2571,7 @@ pub fn decode_cabac_b_2005(
                             None
                         };
                         let ref_index = if active_count > 1 {
-                            decoder.reference_index(
-                                &mut reference_indices,
-                                left_ref,
+                            entropy.reference_index(left_ref,
                                 above_ref,
                                 active_count,
                             )?
@@ -2745,15 +2648,11 @@ pub fn decode_cabac_b_2005(
                             above.map(|state| state.mvd4[list][if part == 1 { 14 } else { 12 }])
                         };
                         let difference = [
-                            decoder.motion_vector_difference(
-                                &mut vectors,
-                                0,
+                            entropy.motion_vector_difference(0,
                                 left_mvd.map(|value| value[0]),
                                 above_mvd.map(|value| value[0]),
                             )?,
-                            decoder.motion_vector_difference(
-                                &mut vectors,
-                                1,
+                            entropy.motion_vector_difference(1,
                                 left_mvd.map(|value| value[1]),
                                 above_mvd.map(|value| value[1]),
                             )?,
@@ -2800,25 +2699,22 @@ pub fn decode_cabac_b_2005(
                     pcm: false,
                 }
             } else {
-                decoder.coded_block_pattern(
-                    &mut patterns,
-                    left.map(|state| state.coded),
+                entropy.coded_block_pattern(left.map(|state| state.coded),
                     above.map(|state| state.coded),
+                    false,
                 )?
             };
             let transform8x8 = if coded.luma != 0 && pps.transform_8x8 && no_small_subpart {
-                decoder.transform_size_8x8_flag(
-                    &mut transform_contexts,
-                    left.map(|state| state.transform8x8),
+                entropy.transform_size_8x8_flag(left.map(|state| state.transform8x8),
                     above.map(|state| state.transform8x8),
                 )?
             } else {
                 false
             };
             if coded.luma != 0 || coded.chroma != 0 {
-                let delta = decoder.mb_qp_delta(&mut qp_contexts, previous_qp_delta_nonzero).map_err(|error| {
+                let delta = entropy.mb_qp_delta(previous_qp_delta_nonzero).map_err(|error| {
                     if trace_b {
-                        eprintln!("B QP error at MB {index} ({x},{y}) kind={kind} coded={coded:?} transform8x8={transform8x8} bits={}: {error:?}", decoder.consumed_bits());
+                        eprintln!("B QP error at MB {index} ({x},{y}) kind={kind} coded={coded:?} transform8x8={transform8x8} bits={}: {error:?}", entropy.consumed_bits());
                     }
                     error
                 })?;
@@ -2833,14 +2729,12 @@ pub fn decode_cabac_b_2005(
                 let mut blocks = [[0; 64]; 4];
                 for (region, levels) in blocks.iter_mut().enumerate() {
                     if coded.luma & (1 << region) != 0 {
-                        *levels = decoder.luma8x8_coefficients(&mut luma8_contexts)?;
+                        *levels = entropy.luma8x8_coefficients()?;
                     }
                 }
                 InterLumaResidual::EightByEight(blocks)
             } else {
-                InterLumaResidual::FourByFour(decoder.luma4x4_macroblock(
-                    &mut luma4_contexts,
-                    coded.luma,
+                InterLumaResidual::FourByFour(entropy.luma4x4_macroblock(coded.luma,
                     Some(left.map_or([false; 4], |state| state.luma_right)),
                     Some(above.map_or([false; 4], |state| state.luma_bottom)),
                 )?)
@@ -2849,18 +2743,14 @@ pub fn decode_cabac_b_2005(
             let mut ac_levels = [[[0; 15]; 4]; 2];
             if coded.chroma != 0 {
                 for channel in 0..2 {
-                    dc_levels[channel] = decoder.chroma_dc_coefficients(
-                        &mut chroma_dc_contexts,
-                        Some(left.is_some_and(|state| state.chroma_dc[channel])),
+                    dc_levels[channel] = entropy.chroma_dc_coefficients(Some(left.is_some_and(|state| state.chroma_dc[channel])),
                         Some(above.is_some_and(|state| state.chroma_dc[channel])),
                     )?;
                 }
             }
             if coded.chroma == 2 {
                 for channel in 0..2 {
-                    ac_levels[channel] = decoder.chroma_ac_macroblock(
-                        &mut chroma_ac_contexts,
-                        Some(left.map_or([false; 2], |state| state.chroma_right[channel])),
+                    ac_levels[channel] = entropy.chroma_ac_macroblock(channel, Some(left.map_or([false; 2], |state| state.chroma_right[channel])),
                         Some(above.map_or([false; 2], |state| state.chroma_bottom[channel])),
                     )?;
                 }
@@ -3058,15 +2948,15 @@ pub fn decode_cabac_b_2005(
                     "B mb {index} ({x},{y}) kind={kind} skipped={skipped} qp={qp} cbp=({}, {}) refs={motion:?} bits={mb_start_bits}..{}",
                     coded.luma,
                     coded.chroma,
-                    decoder.consumed_bits()
+                    entropy.consumed_bits()
                 );
             }
-            let ended = decoder.terminate()?;
+            let ended = entropy.end_of_slice()?;
             if ended != (index + 1 == mb_count) {
                 if trace_b {
                     eprintln!(
                         "B inter termination at {index}: kind={kind} skipped={skipped} ended={ended} bits={}/{}",
-                        decoder.consumed_bits(),
+                        entropy.consumed_bits(),
                         (slice.rbsp.len() - slice.data_byte_offset) * 8
                     );
                 }

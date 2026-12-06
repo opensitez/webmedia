@@ -68,6 +68,40 @@ pub(super) fn type0_pic_order_count(
     Ok((msb, full))
 }
 
+/// H.264 8.2.1 for progressive pictures of POC type 0 or 2, as (msb, POC).
+/// `previous_reference` is the last reference picture in decoding order as
+/// (msb, lsb, frame_num, POC); `None` at an IDR. Without frame_num gaps or
+/// MMCO 5, its FrameNumOffset is POC / 2 - frame_num and later non-reference
+/// pictures share the next reference's frame_num, so it stands in for
+/// prevFrameNum and prevFrameNumOffset.
+pub(super) fn picture_order_count(
+    sps: &SequenceParameters,
+    lsb: u32,
+    frame_num: u32,
+    nal_header: u8,
+    previous_reference: Option<(i32, u32, u32, i32)>,
+) -> Result<(i32, i32), AvcError> {
+    match sps.pic_order_cnt_lsb_bits {
+        Some(lsb_bits) => type0_pic_order_count(
+            lsb,
+            lsb_bits,
+            previous_reference.map(|(msb, lsb, _, _)| (msb, lsb)),
+        ),
+        None if sps.pic_order_cnt_type == 2 => {
+            let Some((_, _, previous_frame_num, previous_poc)) = previous_reference else {
+                return Ok((0, 0));
+            };
+            let previous_offset = i64::from(previous_poc / 2) - i64::from(previous_frame_num);
+            let offset = previous_offset
+                + if previous_frame_num > frame_num { 1i64 << sps.frame_num_bits } else { 0 };
+            let poc = 2 * (offset + i64::from(frame_num)) - i64::from(nal_header & 0x60 == 0);
+            let poc = i32::try_from(poc).map_err(|_| AvcError::TooLarge)?;
+            Ok((0, poc))
+        }
+        None => Err(AvcError::Unsupported("POC type")),
+    }
+}
+
 /// Fields from the original 2003 picture parameter set (7.3.2.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PictureParameters2003 {
@@ -107,6 +141,8 @@ pub struct CabacIdrISlice {
     pub beta_offset: i32,
     pub rbsp: Vec<u8>,
     pub data_byte_offset: usize,
+    /// Where macroblock data starts; CABAC data is byte-aligned.
+    pub data_bit_offset: usize,
     pub marking: Vec<MemoryManagement>,
 }
 
@@ -130,6 +166,8 @@ pub struct CabacInterSlice {
     pub weights: Option<PredictionWeightTable>,
     pub rbsp: Vec<u8>,
     pub data_byte_offset: usize,
+    /// Where macroblock data starts; CABAC data is byte-aligned.
+    pub data_bit_offset: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,7 +207,10 @@ pub struct AvcConfig {
 
 impl AvcConfig {
     pub fn parse(data: &[u8]) -> Result<Self, AvcError> {
-        if data.len() < 7 || data[0] != 1 || data[4] & 0xfc != 0xfc || data[5] & 0xe0 != 0xe0 {
+        // ISO/IEC 14496-15 §5.3.3.1: readers ignore the reserved bits ahead of
+        // lengthSizeMinusOne and numOfSequenceParameterSets. Some encoders
+        // (JW Player's, for one) write them as zeros rather than ones.
+        if data.len() < 7 || data[0] != 1 {
             return Err(AvcError::InvalidData("invalid avcC header"));
         }
         let nal_length_size = usize::from((data[4] & 3) + 1);
@@ -552,8 +593,8 @@ pub fn parse_cabac_i_slice(
     if !matches!(nal_type, 1 | 5) {
         return Err(AvcError::InvalidData("expected I slice"));
     }
-    if !sps.frame_mbs_only || sps.pic_order_cnt_type != 0 || pps.slice_groups != 1 || !pps.cabac {
-        return Err(AvcError::Unsupported("CABAC IDR header shape"));
+    if !sps.frame_mbs_only || sps.pic_order_cnt_type == 1 || pps.slice_groups != 1 {
+        return Err(AvcError::Unsupported("I slice header shape"));
     }
     if pps.sequence_id != sps.id {
         return Err(AvcError::InvalidData("PPS refers to another SPS"));
@@ -577,12 +618,13 @@ pub fn parse_cabac_i_slice(
     if nal_type == 5 {
         bits.ue()?; // idr_pic_id
     }
-    let pic_order_cnt_lsb = bits.read(
-        sps.pic_order_cnt_lsb_bits
-            .ok_or(AvcError::Unsupported("POC type"))?,
-    )?;
-    if pps.pic_order_present {
-        bits.se()?;
+    // Type 2 derives the order from frame_num and codes no POC fields.
+    let mut pic_order_cnt_lsb = 0;
+    if let Some(lsb_bits) = sps.pic_order_cnt_lsb_bits {
+        pic_order_cnt_lsb = bits.read(lsb_bits)?;
+        if pps.pic_order_present {
+            bits.se()?;
+        }
     }
     if pps.redundant_pic_cnt_present {
         bits.ue()?;
@@ -625,11 +667,12 @@ pub fn parse_cabac_i_slice(
         }
         deblocking_disabled = disable_idc == 1;
     }
-    while bits.bit % 8 != 0 {
+    while pps.cabac && bits.bit % 8 != 0 {
         if bits.read(1)? != 1 {
             return Err(AvcError::InvalidData("invalid CABAC alignment"));
         }
     }
+    let data_bit_offset = bits.bit;
     let data_byte_offset = bits.bit / 8;
     if data_byte_offset >= rbsp.len() {
         return Err(AvcError::Incomplete);
@@ -644,6 +687,7 @@ pub fn parse_cabac_i_slice(
         beta_offset,
         rbsp,
         data_byte_offset,
+        data_bit_offset,
         marking,
     })
 }
@@ -725,8 +769,8 @@ pub fn parse_cabac_inter_slice(
     sps: &SequenceParameters,
     pps: &PictureParameters2003,
 ) -> Result<CabacInterSlice, AvcError> {
-    if !sps.frame_mbs_only || sps.pic_order_cnt_type != 0 || pps.slice_groups != 1 || !pps.cabac {
-        return Err(AvcError::Unsupported("CABAC inter header shape"));
+    if !sps.frame_mbs_only || sps.pic_order_cnt_type == 1 || pps.slice_groups != 1 {
+        return Err(AvcError::Unsupported("inter slice header shape"));
     }
     if pps.sequence_id != sps.id {
         return Err(AvcError::InvalidData(
@@ -748,12 +792,13 @@ pub fn parse_cabac_inter_slice(
     }
     let is_b = slice_type % 5 == 1;
     let frame_num = bits.read(sps.frame_num_bits)?;
-    let pic_order_cnt_lsb = bits.read(
-        sps.pic_order_cnt_lsb_bits
-            .ok_or(AvcError::Unsupported("POC type"))?,
-    )?;
-    if pps.pic_order_present {
-        bits.se()?;
+    // Type 2 derives the order from frame_num and codes no POC fields.
+    let mut pic_order_cnt_lsb = 0;
+    if let Some(lsb_bits) = sps.pic_order_cnt_lsb_bits {
+        pic_order_cnt_lsb = bits.read(lsb_bits)?;
+        if pps.pic_order_present {
+            bits.se()?;
+        }
     }
     if pps.redundant_pic_cnt_present {
         bits.ue()?;
@@ -801,7 +846,7 @@ pub fn parse_cabac_inter_slice(
             return Err(AvcError::TooLarge);
         }
     }
-    let cabac_init_idc = bits.ue()?;
+    let cabac_init_idc = if pps.cabac { bits.ue()? } else { 0 };
     if cabac_init_idc > 2 {
         return Err(AvcError::InvalidData("CABAC initialization out of range"));
     }
@@ -823,11 +868,12 @@ pub fn parse_cabac_inter_slice(
         }
         deblocking_disabled = disable_idc == 1;
     }
-    while bits.bit % 8 != 0 {
+    while pps.cabac && bits.bit % 8 != 0 {
         if bits.read(1)? != 1 {
             return Err(AvcError::InvalidData("invalid CABAC alignment"));
         }
     }
+    let data_bit_offset = bits.bit;
     let data_byte_offset = bits.bit / 8;
     if data_byte_offset >= rbsp.len() {
         return Err(AvcError::Incomplete);
@@ -851,6 +897,7 @@ pub fn parse_cabac_inter_slice(
         weights,
         rbsp,
         data_byte_offset,
+        data_bit_offset,
     })
 }
 
@@ -1663,6 +1710,10 @@ mod tests {
         assert_eq!(config.sequence_parameters[0].height, 720);
         assert_eq!(config.sequence_parameters[0].profile_idc, 100);
         assert_eq!(config.picture_parameter_sets, vec![pps.to_vec()]);
+        let mut zero_reserved = avcc.clone();
+        zero_reserved[4] = 0x03;
+        zero_reserved[5] = 0x01;
+        assert_eq!(AvcConfig::parse(&zero_reserved), Ok(config), "reserved bits are ignored");
         avcc[3] = 30;
         assert_eq!(
             AvcConfig::parse(&avcc),

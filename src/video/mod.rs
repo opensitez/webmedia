@@ -4,6 +4,8 @@ pub use crate::av1;
 pub mod backend;
 pub mod h264;
 pub mod h264_cabac;
+mod h264_cavlc;
+mod h264_entropy;
 mod h264_deblock;
 mod h264_high;
 mod h264_inter;

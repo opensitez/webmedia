@@ -2,8 +2,8 @@
 
 use super::backend::{MediaDecodeError, MediaMetadata, StreamingVideoDecoder, VideoFrame};
 use super::h264::{
-    AvcError, MemoryManagement, NalStream, decode_intra_2003, frame_from_yuv420,
-    parse_cabac_inter_slice, parse_pps_2003, parse_pps_2005, parse_slice_type,
+    AvcError, MemoryManagement, NalStream, frame_from_yuv420, parse_cabac_inter_slice,
+    parse_pps_2005, parse_slice_type,
 };
 #[cfg(test)]
 use super::h264_high::decode_cabac_idr_2005;
@@ -302,11 +302,7 @@ impl Mp4AvcStream {
                         .first()
                         .ok_or(MediaDecodeError::Unsupported)?;
                     picture = Some(match sps.profile_idc {
-                        66 => {
-                            let pps = parse_pps_2003(pps).map_err(Self::avc_error)?;
-                            decode_intra_2003(&nal, sps, &pps).map_err(Self::avc_error)?
-                        }
-                        77 | 100 => {
+                        66 | 77 | 100 => {
                             let pps = parse_pps_2005(pps).map_err(Self::avc_error)?;
                             let yuv = decode_cabac_idr_yuv_2005(&nal, sps, &pps)
                                 .map_err(Self::avc_error)?;
@@ -623,7 +619,7 @@ impl StreamingVideoDecoder for Mp4AvcStream {
 mod tests {
     use super::*;
     use crate::video::h264::{
-        AvcConfig, parse_cabac_idr_i_slice, parse_cabac_inter_slice, parse_pps_2005, parse_sps,
+        AvcConfig, parse_cabac_idr_i_slice, parse_cabac_inter_slice, parse_pps_2003, parse_pps_2005, parse_sps,
         type0_pic_order_count,
     };
 
